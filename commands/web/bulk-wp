@@ -1,0 +1,183 @@
+#!/bin/bash
+
+## Description: Run an arbitrary WP-CLI command multiple sites that share an upstream
+## Usage: bulk-wp [flags] <upstream-id> -- <wp-cli command>
+## Example: ddev bulk-wp aaa86846-3531-4851-a638-d8f115d555e3 --env live -- plugin update --all
+##          ddev bulk-wp --dry-run aaa86846-3531-4851-a638-d8f115d555e3 --env dev -- cache flush
+##          ddev bulk-wp --csv out.csv aaa86846-3531-4851-a638-d8f115d555e3 --env test -- core version
+## Prerequisites: TERMINUS_MACHINE_TOKEN in ~/.ddev/global_config.yaml (web_environment) for API auth,
+##                and `ddev auth ssh` with a Pantheon-registered SSH key (terminus wp runs over SSH).
+## Flags: [{"Name":"env","Shorthand":"e","Usage":"Pantheon environment: dev|test|live (required)","Type":"string"},{"Name":"dry-run","Shorthand":"d","Usage":"Preview actions without making changes","Type":"bool"},{"Name":"yes","Shorthand":"y","Usage":"Skip the confirmation prompt (required for live unless set)","Type":"bool"},{"Name":"csv","Shorthand":"c","Usage":"Export results to CSV file","Type":"string"},{"Name":"verbose","Shorthand":"v","Usage":"Enable verbose output","Type":"bool"}]
+## ExecRaw: true
+#ddev-generated
+
+UPSTREAM_ID=""
+ENV=""
+DRY_RUN=false
+ASSUME_YES=false
+EXPORT_CSV=false
+CSV_FILE=""
+VERBOSE=false
+declare -a WP_ARGS=()
+LOG_FILE="bulk_wp_$(date +%Y%m%d_%H%M%S).log"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+print_message() { echo -e "${1}${2}${NC}"; echo "$(date '+%Y-%m-%d %H:%M:%S') - $2" >> "$LOG_FILE"; }
+verbose_log()   { [ "$VERBOSE" = true ] && print_message "$BLUE" "[VERBOSE] $1"; }
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -d|--dry-run) DRY_RUN=true; shift ;;
+            -y|--yes)     ASSUME_YES=true; shift ;;
+            -v|--verbose) VERBOSE=true; shift ;;
+            -e|--env)     ENV="$2"; shift 2 ;;
+            -c|--csv)     EXPORT_CSV=true; CSV_FILE="$2"; shift 2 ;;
+            --)           shift; WP_ARGS=("$@"); break ;;
+            *)
+                [ -z "$UPSTREAM_ID" ] && { UPSTREAM_ID="$1"; shift; continue; }
+                print_message "$RED" "Error: Unexpected argument: $1"; exit 1 ;;
+        esac
+    done
+}
+
+validate_prerequisites() {
+    [ -z "$UPSTREAM_ID" ] && {
+        print_message "$RED" "Error: <upstream-id> is required."; exit 1; }
+    [ -z "$ENV" ] && {
+        print_message "$RED" "Error: --env is required (dev|test|live)."; exit 1; }
+    case "$ENV" in
+        dev|test|live) ;;
+        *) print_message "$RED" "Error: --env must be one of dev|test|live (got: $ENV)."; exit 1 ;;
+    esac
+    [ ${#WP_ARGS[@]} -eq 0 ] && {
+        print_message "$RED" "Error: a WP-CLI command is required after '--'."; exit 1; }
+    for cmd in terminus jq; do
+        command -v "$cmd" &>/dev/null || { print_message "$RED" "Error: $cmd not found."; exit 1; }
+    done
+    ensure_terminus_auth
+}
+
+# `terminus auth:whoami` exits 0 even when logged out, so detect login via its
+# output. If not logged in, authenticate with TERMINUS_MACHINE_TOKEN (set in the
+# DDEV container env via ~/.ddev/global_config.yaml web_environment).
+ensure_terminus_auth() {
+    terminus auth:whoami 2>&1 | grep -qi "not logged in" || return 0
+    if [ -z "${TERMINUS_MACHINE_TOKEN:-}" ]; then
+        print_message "$RED" "Error: Terminus is not logged in and TERMINUS_MACHINE_TOKEN is not set."
+        print_message "$RED" "Set it once with:"
+        print_message "$RED" "  ddev config global --web-environment-add=\"TERMINUS_MACHINE_TOKEN=<token>\" && ddev restart"
+        exit 1
+    fi
+    verbose_log "Terminus not logged in; authenticating with TERMINUS_MACHINE_TOKEN."
+    terminus auth:login --machine-token="${TERMINUS_MACHINE_TOKEN}" &>/dev/null || {
+        print_message "$RED" "Error: terminus auth:login failed. Check that TERMINUS_MACHINE_TOKEN is valid."; exit 1; }
+}
+
+init_csv() {
+    [ "$EXPORT_CSV" = true ] && {
+        echo "Site,Status,Notes" > "$CSV_FILE"
+        print_message "$GREEN" "CSV export: $CSV_FILE"; }
+}
+
+add_to_csv() { [ "$EXPORT_CSV" = true ] && echo "$1,$2,$3" >> "$CSV_FILE"; }
+
+run_wp() {
+    local site=$1
+    verbose_log "Running on ${site}.${ENV}: wp ${WP_ARGS[*]}"
+    terminus wp "${site}.${ENV}" -- "${WP_ARGS[@]}" </dev/null 2>&1
+}
+
+main() {
+    parse_args "$@"
+    validate_prerequisites
+    init_csv
+
+    print_message "$GREEN" "============================================"
+    print_message "$GREEN" " Upstream Sites — Bulk WP-CLI Runner"
+    print_message "$GREEN" "============================================"
+    print_message "$YELLOW" "Upstream: $UPSTREAM_ID"
+    print_message "$YELLOW" "Environment: $ENV"
+    print_message "$YELLOW" "Command: wp ${WP_ARGS[*]}"
+    [ "$DRY_RUN" = true ] && print_message "$YELLOW" "Mode: DRY RUN"
+    echo ""
+
+    print_message "$YELLOW" "Fetching sites for upstream..."
+    ERR_FILE="$(mktemp)"
+    if ! SITES=$(terminus site:list --upstream="$UPSTREAM_ID" --format=json 2>"$ERR_FILE"); then
+        print_message "$RED" "Failed to fetch sites for upstream:"
+        print_message "$RED" "$(cat "$ERR_FILE")"
+        rm -f "$ERR_FILE"
+        exit 1
+    fi
+    rm -f "$ERR_FILE"
+
+    SITE_COUNT=$(echo "$SITES" | jq 'if type == "object" then [.[]] else . end | length')
+    print_message "$GREEN" "Found $SITE_COUNT sites."
+    echo ""
+
+    SITE_NAMES=$(echo "$SITES" | jq -r '
+        if type == "object" then [.[]] else . end
+        | .[] | select(type == "object") | .name // empty
+    ')
+
+    # Live safety prompt.
+    if [ "$ENV" = "live" ] && [ "$DRY_RUN" = false ] && [ "$ASSUME_YES" = false ]; then
+        print_message "$RED" "WARNING: about to run 'wp ${WP_ARGS[*]}' on LIVE for $SITE_COUNT sites."
+        read -rp "Type 'yes' to proceed: " CONFIRM
+        [ "$CONFIRM" != "yes" ] && { print_message "$YELLOW" "Aborted."; exit 0; }
+        echo ""
+    fi
+
+    declare -a SUCCESS=() FAILED=()
+    CURRENT=0
+
+    while IFS= read -r SITE <&3; do
+        ((CURRENT++))
+        echo -n "[$CURRENT/$SITE_COUNT] $SITE... "
+
+        if [ "$DRY_RUN" = true ]; then
+            echo "would run (dry run)"
+            SUCCESS+=("$SITE")
+            add_to_csv "$SITE" "would_run" "Dry run"
+            continue
+        fi
+
+        if ! OUT=$(run_wp "$SITE"); then
+            ERR=$(echo "$OUT" | grep -iE 'error|fatal' | head -n1)
+            [ -z "$ERR" ] && ERR=$(echo "$OUT" | tail -n1)
+            echo "failed: $ERR"
+            verbose_log "$SITE output: $OUT"
+            FAILED+=("$SITE — $ERR")
+            add_to_csv "$SITE" "failed" "$(echo "$ERR" | tr ',' ';')"
+        else
+            echo "done"
+            verbose_log "$SITE output: $OUT"
+            SUCCESS+=("$SITE")
+            add_to_csv "$SITE" "done" "OK"
+        fi
+
+    done 3<<< "$SITE_NAMES"
+
+    echo ""
+    print_message "$GREEN" "============================================"
+    print_message "$GREEN" " Summary"
+    print_message "$GREEN" "============================================"
+    print_message "$GREEN" "Success:  ${#SUCCESS[@]} sites"
+    print_message "$RED"   "Failed:   ${#FAILED[@]} sites"
+
+    [ ${#FAILED[@]} -gt 0 ] && {
+        echo ""; print_message "$RED" "Failed sites:"
+        for s in "${FAILED[@]}"; do echo "  - $s"; done; }
+
+    [ "$EXPORT_CSV" = true ] && print_message "$GREEN" "CSV: $CSV_FILE"
+    print_message "$GREEN" "Log: $LOG_FILE"
+    [ "$DRY_RUN" = true ] && print_message "$YELLOW" "DRY RUN — no changes were made."
+}
+
+main "$@"
